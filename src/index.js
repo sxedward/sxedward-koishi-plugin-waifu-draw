@@ -63,6 +63,16 @@ const Config = Schema.object({
     .default(20)
     .description('每位用户每天最多抽取次数（按自然日 00:00 重置）。0 表示不限制。'),
 
+  adminCooldown: Schema.natural()
+    .min(0)
+    .max(86400)
+    .description('管理员专用抽老婆冷却时间（秒），与普通用户分开计算；0 表示不限制。留空则与普通用户 CD 相同。'),
+
+  adminDailyLimit: Schema.natural()
+    .min(0)
+    .max(100000)
+    .description('管理员专用每日抽取次数（按自然日 00:00 重置），与普通用户分开计算；0 表示不限制。留空则与普通用户次数相同。'),
+
   sendPhoto: Schema.boolean()
     .default(true)
     .description('抽中时是否一并发送照片。关闭后只发送名字与情缘。'),
@@ -76,6 +86,8 @@ function normalizeConfig(config = {}) {
     photoDir: String(config.photoDir || PHOTO_DIR),
     cooldown: Number.isFinite(config.cooldown) ? Math.max(0, config.cooldown) : 10,
     dailyLimit: Number.isFinite(config.dailyLimit) ? Math.max(0, config.dailyLimit) : 20,
+    adminCooldown: Number.isFinite(config.adminCooldown) ? Math.max(0, config.adminCooldown) : null,
+    adminDailyLimit: Number.isFinite(config.adminDailyLimit) ? Math.max(0, config.adminDailyLimit) : null,
     sendPhoto: config.sendPhoto !== false,
   }
 }
@@ -165,7 +177,7 @@ function safeFileName(value) {
 
 module.exports.name = name
 module.exports.Config = Config
-module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群）；管理员可用“老婆添加 / 老婆删除”维护名单。'
+module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群）；管理员有独立的 CD 与每日次数限制，并可用“老婆添加 / 老婆删除”维护名单。'
 
 module.exports.apply = async (ctx, rawConfig) => {
   const config = normalizeConfig(rawConfig)
@@ -359,13 +371,17 @@ module.exports.apply = async (ctx, rawConfig) => {
         scheduleSave()
       }
 
-      if (config.cooldown > 0 && record.lastDraw > 0) {
-        const remaining = Math.ceil((config.cooldown * 1000 - (now - record.lastDraw)) / 1000)
+      const admin = isAdmin(config, session)
+      const cooldown = admin && config.adminCooldown !== null ? config.adminCooldown : config.cooldown
+      const dailyLimit = admin && config.adminDailyLimit !== null ? config.adminDailyLimit : config.dailyLimit
+
+      if (cooldown > 0 && record.lastDraw > 0) {
+        const remaining = Math.ceil((cooldown * 1000 - (now - record.lastDraw)) / 1000)
         if (remaining > 0) return `抽老婆冷却中，还需等待 ${remaining} 秒。`
       }
 
-      if (config.dailyLimit > 0 && record.dayCount >= config.dailyLimit) {
-        return `今天的 ${config.dailyLimit} 次抽取机会已用完，明天 00:00 后再来吧。`
+      if (dailyLimit > 0 && record.dayCount >= dailyLimit) {
+        return `今天的 ${dailyLimit} 次抽取机会已用完，明天 00:00 后再来吧。`
       }
 
       if (!wives.length) return '管理员还没有添加老婆，请让管理员在插件面板或使用“老婆添加”命令添加。'
