@@ -202,6 +202,41 @@ async function run() {
     const limitBlocked = textOf(await limitDraw({ session: session() }))
     assert.match(limitBlocked, /今天的 2 次抽取机会已用完/)
 
+    // 管理员独立 CD / 次数：管理员宽松、普通用户严格，互不影响。
+    const adminDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-adminlimit-'))
+    const adminConfig = {
+      ...baseConfig,
+      cooldown: 3600,
+      dailyLimit: 1,
+      adminCooldown: 0,
+      adminDailyLimit: 100,
+    }
+    const adminCtx = await prepare(adminDir, adminConfig)
+    const adminDraw = adminCtx.commands.get('抽老婆').handler
+    const adminSession = session('10001', 'onebot', 1) // admins 列表里的管理员
+    for (let index = 0; index < 3; index += 1) {
+      assert.match(textOf(await adminDraw({ session: adminSession })), /抽到了：/, '管理员应使用独立限制，可连续抽 3 次')
+    }
+    const normalSession = session('99999', 'onebot', 1) // 普通用户
+    await adminDraw({ session: normalSession })
+    const normalCd = textOf(await adminDraw({ session: normalSession }))
+    assert.match(normalCd, /冷却中，还需等待 \d+ 秒/, '普通用户应仍受全局 CD 限制')
+    // 权限 4+ 的用户同样按管理员限制处理。
+    const authorityAdmin = session('88888', 'onebot', 4)
+    await adminDraw({ session: authorityAdmin })
+    assert.match(textOf(await adminDraw({ session: authorityAdmin })), /抽到了：/, '权限 4+ 用户应使用管理员限制')
+
+    // 管理员字段留空时回退到普通用户配置。
+    const fallbackDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-adminfallback-'))
+    const fallback = await prepare(fallbackDir, { ...baseConfig, cooldown: 3600, dailyLimit: 0 })
+    const fallbackDraw = fallback.commands.get('抽老婆').handler
+    await fallbackDraw({ session: adminSession })
+    assert.match(
+      textOf(await fallbackDraw({ session: adminSession })),
+      /冷却中，还需等待 \d+ 秒/,
+      '管理员配置留空时应回退到普通用户 CD',
+    )
+
     // 照片缺失时仍显示文字并给出提示。
     const missingDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-missing-'))
     const missingConfig = {
@@ -272,13 +307,13 @@ async function run() {
     assert.match(textOf(empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, missing, first, cross]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, missingDir, manageDir, firstDir, crossDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / missing photo / manage commands / panel override / empty list / first-draw hint / cross-group')
+    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / empty list / first-draw hint / cross-group')
   } finally {
     await fs.rm(baseDir, { recursive: true, force: true })
   }
