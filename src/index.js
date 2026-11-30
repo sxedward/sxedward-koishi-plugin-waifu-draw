@@ -14,7 +14,9 @@ const DATA_DIR = path.join('data', name)
 const PHOTO_DIR = path.join(DATA_DIR, 'photos')
 const USERS_FILE = 'users.json'
 const WIVES_FILE = 'wives.json'
+const MEMBERS_FILE = 'members.json'
 const TOP_COUNT = 7
+const MAX_QUERY_RESULTS = 10
 const MAX_PHOTO_SIZE = 12 * 1024 * 1024
 
 const MIME_TYPES = {
@@ -133,6 +135,34 @@ function sanitizeRecord(input) {
   return record
 }
 
+// 成员资料（来自腾讯文档「成员信息」表）的规范化与模糊查询。
+function sanitizeMember(input) {
+  if (!input || typeof input !== 'object') return null
+  const text = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
+  const member = {
+    name: text(input.name),
+    group: text(input.group),
+    weibo: text(input.weibo),
+    photoUrl: text(input.photoUrl),
+    photoFile: text(input.photoFile),
+    remark: text(input.remark),
+    status: text(input.status),
+  }
+  return member.name ? member : null
+}
+
+function normalizeMembers(input) {
+  const list = Array.isArray(input)
+    ? input
+    : (input && Array.isArray(input.members) ? input.members : [])
+  const result = []
+  for (const item of list) {
+    const member = sanitizeMember(item)
+    if (member) result.push(member)
+  }
+  return result
+}
+
 // 统计与抽取记录只按「平台:用户」区分，刻意不含 guildId / channelId，
 // 因此同一用户跨任意群的抽取都会汇入同一份记录（单人全局汇总，不分群）。
 function userKey(session) {
@@ -177,13 +207,14 @@ function safeFileName(value) {
 
 module.exports.name = name
 module.exports.Config = Config
-module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群）；管理员有独立的 CD 与每日次数限制，并可用“老婆添加 / 老婆删除”维护名单。'
+module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群）；管理员有独立的 CD 与每日次数限制，可用“老婆添加 / 老婆删除”维护名单，并用“查老婆”模糊查询成员资料。'
 
 module.exports.apply = async (ctx, rawConfig) => {
   const config = normalizeConfig(rawConfig)
   const dataDir = path.resolve(ctx.baseDir, DATA_DIR)
   const usersFile = path.join(dataDir, USERS_FILE)
   const wivesFile = path.join(dataDir, WIVES_FILE)
+  const membersFile = path.join(dataDir, MEMBERS_FILE)
   const photoDir = path.isAbsolute(config.photoDir)
     ? path.resolve(config.photoDir)
     : path.resolve(ctx.baseDir, config.photoDir)
@@ -191,6 +222,8 @@ module.exports.apply = async (ctx, rawConfig) => {
   let records = {}
   let wives = []
   let wivesSignature = ''
+  let members = []
+  let membersMeta = {}
   let saveTimer = null
   let saveChain = Promise.resolve()
 
@@ -248,6 +281,50 @@ module.exports.apply = async (ctx, rawConfig) => {
     await persistWives()
   }
 
+  async function loadMembers() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(membersFile, 'utf8'))
+      members = normalizeMembers(parsed)
+      membersMeta = {
+        source: String(parsed?.source || ''),
+        sourceUrl: String(parsed?.sourceUrl || ''),
+        notice: String(parsed?.notice || ''),
+      }
+      logger.info(`已加载成员资料 ${members.length} 条`)
+    } catch (error) {
+      if (error.code !== 'ENOENT') logger.warn(`读取成员资料失败：${error.message}`)
+      members = []
+      membersMeta = {}
+    }
+  }
+
+  async function importMembers(text) {
+    const parsed = JSON.parse(text)
+    const imported = normalizeMembers(parsed)
+    if (!imported.length) throw new Error('资料中没有可用的成员记录')
+    await writeJson(membersFile, {
+      source: String(parsed?.source || '腾讯文档「成员信息」工作表'),
+      sourceUrl: String(parsed?.sourceUrl || ''),
+      notice: String(parsed?.notice || ''),
+      members: imported.map((member) => ({
+        name: member.name,
+        group: member.group,
+        weibo: member.weibo,
+        photoUrl: member.photoUrl,
+        photoFile: member.photoFile,
+        remark: member.remark,
+        status: member.status,
+      })),
+    })
+    members = imported
+    membersMeta = {
+      source: String(parsed?.source || ''),
+      sourceUrl: String(parsed?.sourceUrl || ''),
+      notice: String(parsed?.notice || ''),
+    }
+    return imported.length
+  }
+
   function resolveLocalPhoto(photo) {
     const value = String(photo || '').trim()
     if (!value) return null
@@ -275,6 +352,30 @@ module.exports.apply = async (ctx, rawConfig) => {
       logger.warn(`读取老婆照片失败（${file}）：${error.message}`)
       return h.text(`（照片读取失败：${path.basename(file)}，请检查面板中的照片文件名）`)
     }
+  }
+
+  // 成员资料照片：优先本地照片文件，回退到在线公式照链接。
+  async function buildMemberPhoto(member) {
+    if (!config.sendPhoto) return null
+    if (member.photoFile) {
+      const local = path.resolve(photoDir, path.basename(member.photoFile))
+      const relative = path.relative(photoDir, local)
+      if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
+        try {
+          const buffer = await fs.readFile(local)
+          if (buffer.length && buffer.length <= MAX_PHOTO_SIZE) {
+            const mime = MIME_TYPES[path.extname(local).toLowerCase()] || 'image/jpeg'
+            return h.image(buffer, mime)
+          }
+        } catch {
+          // 本地文件不存在或过大时改用在线链接
+        }
+      }
+    }
+    if (/^https?:\/\//i.test(member.photoUrl) || /^data:image\//i.test(member.photoUrl)) {
+      return h.image(member.photoUrl)
+    }
+    return null
   }
 
   async function fileExists(file) {
@@ -347,6 +448,7 @@ module.exports.apply = async (ctx, rawConfig) => {
   await fs.mkdir(dataDir, { recursive: true })
   await fs.mkdir(photoDir, { recursive: true })
   await loadState()
+  await loadMembers()
 
   ctx.on('dispose', async () => {
     if (saveTimer) {
@@ -399,7 +501,7 @@ module.exports.apply = async (ctx, rawConfig) => {
 
       const text = [
         `抽到了：${wife.name}`,
-        `情缘：${bond}%（本次，1%~100% 整数）`,
+        `情缘：${bond}%`,
         `累计情缘：${own.bond}%　累计次数：${own.count} 次`,
         ...(isFirst ? [`★ 首次抽到「${wife.name}」！`] : []),
       ].join('\n')
@@ -507,5 +609,90 @@ module.exports.apply = async (ctx, rawConfig) => {
       return `已删除老婆“${wifeName}”${photoNote}\n当前共 ${wives.length} 位。`
     })
 
-  logger.info(`已加载，照片目录：${photoDir}，老婆数量：${wives.length}`)
+  ctx.command('查老婆 <keyword>', '管理员模糊查询成员资料：名字 / 团体 / 公式照 / 微博 / 备注')
+    .alias('waifu.query')
+    .action(async ({ session }, keyword) => {
+      if (!isAdmin(config, session)) return '只有插件面板中设置的管理员可以查询成员资料。'
+      const query = String(keyword || '').trim().toLowerCase()
+      if (!query) return '请提供查询关键词，例如：查老婆 Moshi'
+      if (!members.length) {
+        return `成员资料库为空。请把 members.json 放到 ${membersFile} 后重启插件，或用“查老婆导入”命令导入。`
+      }
+
+      const matched = members.filter((member) => (
+        member.name.toLowerCase().includes(query)
+        || member.group.toLowerCase().includes(query)
+        || member.remark.toLowerCase().includes(query)
+        || member.weibo.toLowerCase().includes(query)
+      ))
+
+      if (!matched.length) return `没有找到与“${keyword}”相关的成员。`
+      const shown = matched.slice(0, MAX_QUERY_RESULTS)
+      const results = []
+      for (const member of shown) {
+        const lines = [
+          `【${member.name}${member.status}】`,
+          `所属团体：${member.group || '—'}`,
+          `微博：${member.weibo || '—'}`,
+          `备注：${member.remark || '—'}`,
+        ]
+        results.push(h.text(lines.join('\n')))
+        const photo = await buildMemberPhoto(member)
+        if (photo) results.push(photo)
+      }
+      if (matched.length > shown.length) {
+        results.push(h.text(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`))
+      }
+      results.push(h.text(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`))
+      return results
+    })
+
+  ctx.command('查老婆导入 [source]', '管理员导入或重载成员资料（粘贴 JSON，或提供本地文件路径 / http(s) 链接）')
+    .alias('waifu.import')
+    .action(async ({ session }, source) => {
+      if (!isAdmin(config, session)) return '只有插件面板中设置的管理员可以导入成员资料。'
+      let text = String(source || '').trim()
+      if (!text) {
+        const elements = Array.isArray(session.elements) ? session.elements : []
+        const imageOrFile = elements.find((element) => element && (element.type === 'file' || element.type === 'image'))
+        if (imageOrFile) {
+          const attrs = imageOrFile.attrs || {}
+          text = String(attrs.url || attrs.src || '').trim()
+        }
+      }
+      if (!text) {
+        try {
+          text = await fs.readFile(membersFile, 'utf8')
+        } catch {
+          return '请粘贴 members.json 内容、给出本地文件路径 / http(s) 链接，或先把文件放到插件数据目录。'
+        }
+      }
+
+      // 本地路径
+      if (!/^https?:\/\//i.test(text) && !text.trimStart().startsWith('{') && !text.trimStart().startsWith('[')) {
+        const file = path.isAbsolute(text) ? path.resolve(text) : path.resolve(ctx.baseDir, text)
+        try {
+          text = await fs.readFile(file, 'utf8')
+        } catch (error) {
+          return `读取文件失败：${error.message}`
+        }
+      } else if (/^https?:\/\//i.test(text)) {
+        try {
+          const response = await fetch(text, { signal: AbortSignal.timeout(15000) })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          text = await response.text()
+        } catch (error) {
+          return `下载资料失败：${error.message}`
+        }
+      }
+
+      try {
+        const count = await importMembers(text)
+        return `已导入成员资料 ${count} 条，保存在 ${membersFile}。`
+      } catch (error) {
+        return `导入失败：${error.message}`
+      }
+    })
+
+  logger.info(`已加载，照片目录：${photoDir}，老婆数量：${wives.length}，成员资料：${members.length} 条`)
 }
