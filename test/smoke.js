@@ -119,7 +119,7 @@ async function run() {
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-test-'))
   try {
     const { commands, dispose } = await prepare(baseDir)
-    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除'])
+    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除', '查老婆', '查老婆导入'])
 
     const draw = commands.get('抽老婆').handler
     const stats = commands.get('老婆统计').handler
@@ -131,7 +131,7 @@ async function run() {
       const result = await draw({ session: session() })
       assert.ok(Array.isArray(result), '抽老婆应返回消息元素数组')
       assert.match(textOf(result), /抽到了：(小红|小美)/)
-      const match = textOf(result).match(/情缘：(\d+)%（本次，1%~100% 整数）/)
+      const match = textOf(result).match(/^情缘：(\d+)%$/m)
       assert.ok(match, '应显示整数情缘')
       assert.ok(Number(match[1]) >= 1 && Number(match[1]) <= 100, '情缘必须在 1~100 之间')
       assert.equal(result.filter((item) => item.type === 'image').length, 1, '应附带一张照片')
@@ -300,6 +300,48 @@ async function run() {
       '面板名单变化后应覆盖命令维护的名单',
     )
 
+    // 成员资料模糊查询：本地照片优先、在线链接回退、权限、条数上限、动态导入。
+    const queryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-query-'))
+    await fs.mkdir(path.join(queryDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
+    await fs.writeFile(path.join(queryDir, 'data', 'waifu-draw', 'photos', '夏夜拯救世界-Moshi.png'), Buffer.from('fake-photo'))
+    const memberData = {
+      source: '腾讯文档「成员信息」工作表',
+      sourceUrl: 'https://docs.qq.com/sheet/DZkpYRmFvTUZXT3ZI',
+      members: [
+        { name: 'Moshi', group: '夏夜拯救世界', weibo: 'https://weibo.com/u/1', photoFile: '夏夜拯救世界-Moshi.png', remark: '飞行成员', status: '' },
+        { name: '未歌mika', group: '夏夜拯救世界', weibo: '', photoUrl: 'https://example.com/mika.jpg', remark: '原：Seeklink', status: '' },
+        ...Array.from({ length: 12 }, (_, i) => ({ name: `Moshi替补${i}`, group: '测试团', remark: '', photoUrl: '' })),
+      ],
+    }
+    await fs.writeFile(path.join(queryDir, 'data', 'waifu-draw', 'members.json'), JSON.stringify(memberData))
+    const queryCtx = await prepare(queryDir)
+    const query = queryCtx.commands.get('查老婆').handler
+    const imported = queryCtx.commands.get('查老婆导入').handler
+
+    const queryText = textOf(await query({ session: session('10001', 'onebot', 1) }, 'Moshi'))
+    assert.match(queryText, /【Moshi】/)
+    assert.match(queryText, /所属团体：夏夜拯救世界/)
+    assert.match(queryText, /微博：https:\/\/weibo\.com\/u\/1/)
+    assert.match(queryText, /备注：飞行成员/)
+    assert.match(queryText, /docs\.qq\.com/)
+    const queryElements = await query({ session: session('10001', 'onebot', 1) }, 'Moshi')
+    assert.ok(queryElements.some((e) => e.type === 'image'), '本地照片应作为图片元素发送')
+    assert.match(textOf(await query({ session: session('10001', 'onebot', 1) }, '不存在的人')), /没有找到/)
+    assert.match(textOf(await query({ session: session('99999', 'onebot', 1) }, 'Moshi')), /只有插件面板/)
+    assert.match(textOf(await query({ session: session('10001', 'onebot', 1) }, 'Moshi')), /还有 3 位匹配成员/)
+
+    const importJson = JSON.stringify({
+      members: [{ name: '新成员', group: '新团体', weibo: 'https://weibo.com/u/999', remark: '导入测试', photoUrl: '' }],
+    })
+    assert.match(
+      textOf(await imported({ session: session('10001', 'onebot', 1) }, importJson)),
+      /已导入成员资料 1 条/,
+    )
+    assert.match(
+      textOf(await query({ session: session('10001', 'onebot', 1) }, '新成员')),
+      /【新成员】[\s\S]*备注：导入测试/,
+    )
+
     // 空名单不应崩溃。
     const empty = createContext(await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-empty-')))
     await plugin.apply(empty.context, { ...baseConfig, waifus: [] })
@@ -307,13 +349,13 @@ async function run() {
     assert.match(textOf(empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / empty list / first-draw hint / cross-group')
+    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / empty list / first-draw hint / cross-group')
   } finally {
     await fs.rm(baseDir, { recursive: true, force: true })
   }
