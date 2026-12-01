@@ -119,7 +119,7 @@ async function run() {
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-test-'))
   try {
     const { commands, dispose } = await prepare(baseDir)
-    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除', '查老婆', '查老婆导入'])
+    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除', '查老婆', '查老婆导入', '老婆同步'])
 
     const draw = commands.get('抽老婆').handler
     const stats = commands.get('老婆统计').handler
@@ -342,6 +342,71 @@ async function run() {
       /【新成员】[\s\S]*备注：导入测试/,
     )
 
+    // 成员资料同步：本地照片优先、在线下载、下载失败回退、重名消歧、权限、名单覆盖。
+    const syncDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-sync-'))
+    await fs.mkdir(path.join(syncDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
+    await fs.writeFile(path.join(syncDir, 'data', 'waifu-draw', 'photos', '夏夜拯救世界-Moshi.png'), Buffer.from('fake-local'))
+    const syncMembers = {
+      source: '腾讯文档「成员信息」工作表',
+      sourceUrl: 'https://docs.qq.com/sheet/DZkpYRmFvTUZXT3ZI',
+      members: [
+        { name: 'Moshi', group: '夏夜拯救世界', photoFile: '夏夜拯救世界-Moshi.png', photoUrl: 'https://example.com/moshi.png' },
+        { name: 'Mika', group: '夏夜拯救世界', photoUrl: 'https://example.com/mika.png' },
+        { name: 'Failed', group: '测试团', photoUrl: 'https://example.com/fail.png' },
+        { name: 'NoPhoto', group: '测试团' },
+        { name: 'Mika', group: '另一团', photoUrl: 'https://example.com/mika2.png' },
+      ],
+    }
+    await fs.writeFile(path.join(syncDir, 'data', 'waifu-draw', 'members.json'), JSON.stringify(syncMembers))
+    const syncCtx = await prepare(syncDir)
+    const sync = syncCtx.commands.get('老婆同步').handler
+    const originalFetch = global.fetch
+    const fetchedUrls = []
+    global.fetch = async (url) => {
+      const target = String(url)
+      fetchedUrls.push(target)
+      if (target.includes('fail')) return { ok: false, status: 500 }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (key) => (key.toLowerCase() === 'content-type' ? 'image/png' : null) },
+        arrayBuffer: async () => Buffer.from('fake-downloaded-png'),
+      }
+    }
+    try {
+      assert.match(textOf(await sync({ session: session('99999', 'onebot', 1) })), /只有插件面板/)
+      const syncText = textOf(await sync({ session: session('10001', 'onebot', 1) }))
+      assert.match(syncText, /共 5 位/)
+      assert.match(syncText, /本地已有 1 张/)
+      assert.match(syncText, /新下载 2 张/)
+      assert.match(syncText, /下载失败 1 张/)
+      assert.match(syncText, /无照片 1 位/)
+      assert.deepEqual(fetchedUrls.sort(), [
+        'https://example.com/fail.png',
+        'https://example.com/mika.png',
+        'https://example.com/mika2.png',
+      ])
+
+      const syncPhotoDir = path.join(syncDir, 'data', 'waifu-draw', 'photos')
+      assert.equal((await fs.readFile(path.join(syncPhotoDir, '夏夜拯救世界-Moshi.png'))).toString(), 'fake-local')
+      assert.equal((await fs.readFile(path.join(syncPhotoDir, '夏夜拯救世界-Mika.png'))).toString(), 'fake-downloaded-png')
+
+      const savedWives = JSON.parse(await fs.readFile(path.join(syncDir, 'data', 'waifu-draw', 'wives.json'), 'utf8'))
+      assert.equal(savedWives.wives.length, 5)
+      assert.ok(savedWives.wives.some((wife) => wife.name === 'Mika（另一团）'))
+      assert.ok(savedWives.wives.some((wife) => wife.name === 'Failed' && wife.photo === 'https://example.com/fail.png'))
+      assert.ok(savedWives.wives.some((wife) => wife.name === 'NoPhoto' && wife.photo === ''))
+
+      // 带来源参数时先导入再同步。
+      const inlineSource = JSON.stringify({
+        members: [{ name: '临时成员', group: '临时团', photoUrl: '' }],
+      })
+      const importSyncText = textOf(await sync({ session: session('10001', 'onebot', 1) }, inlineSource))
+      assert.match(importSyncText, /共 1 位/)
+    } finally {
+      global.fetch = originalFetch
+    }
+
     // 空名单不应崩溃。
     const empty = createContext(await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-empty-')))
     await plugin.apply(empty.context, { ...baseConfig, waifus: [] })
@@ -349,13 +414,13 @@ async function run() {
     assert.match(textOf(empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, syncCtx]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, syncDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / empty list / first-draw hint / cross-group')
+    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / member sync / empty list / first-draw hint / cross-group')
   } finally {
     await fs.rm(baseDir, { recursive: true, force: true })
   }

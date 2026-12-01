@@ -1,7 +1,7 @@
 {
   "name": "@sxedward/koishi-plugin-waifu-draw",
-  "version": "1.0.4",
-  "description": "Koishi v4 抽老婆插件：抽取名字、整数情缘与照片，单人全局汇总统计 TOP7，首次抽到提示，管理员命令增删老婆照片与模糊查询成员资料，支持管理员独立的 CD 和每日次数限制",
+  "version": "1.0.5",
+  "description": "Koishi v4 抽老婆插件：抽取名字、整数情缘与照片，单人全局汇总统计 TOP7，首次抽到提示，管理员命令增删老婆照片、模糊查询成员资料并按腾讯文档批量同步名单与照片，支持管理员独立的 CD 和每日次数限制",
   "homepage": "https://github.com/sxedward/sxedward-koishi-plugin-waifu-draw#readme",
   "repository": {
     "type": "git",
@@ -37,8 +37,8 @@
   },
   "koishi": {
     "description": {
-      "zh": "抽老婆：随机抽取老婆、情缘与照片，首次抽到提示，单人全局统计、管理员独立 CD/次数、面板管理与成员资料模糊查询",
-      "en": "Waifu draw: random wife, intimacy and photo, first-draw hint, per-user global stats, admin-only CD/limits, console config and member fuzzy query"
+      "zh": "抽老婆：随机抽取老婆、情缘与照片，首次抽到提示，单人全局统计、管理员独立 CD/次数、面板管理、成员资料模糊查询与腾讯文档批量同步",
+      "en": "Waifu draw: random wife, intimacy and photo, first-draw hint, per-user global stats, admin-only CD/limits, console config, member fuzzy query and Tencent Docs batch sync"
     }
   }
 }
