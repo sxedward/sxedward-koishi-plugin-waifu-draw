@@ -18,6 +18,9 @@ const MEMBERS_FILE = 'members.json'
 const TOP_COUNT = 7
 const MAX_QUERY_RESULTS = 10
 const MAX_PHOTO_SIZE = 12 * 1024 * 1024
+// 单张图片转 base64 后会让消息体积膨胀约 1/3；QQ / OneBot 对单条消息长度有限制，
+// 因此实际发送时把本地图片压到 2 MB 以内，超过则改用在线链接，避免整条消息被拒收。
+const MAX_SEND_PHOTO_SIZE = 2 * 1024 * 1024
 const SYNC_CONCURRENCY = 6
 
 const MIME_TYPES = {
@@ -383,12 +386,12 @@ module.exports.apply = async (ctx, rawConfig) => {
     try {
       const buffer = await fs.readFile(file)
       if (!buffer.length) throw new Error('文件为空')
-      if (buffer.length > MAX_PHOTO_SIZE) throw new Error('图片超过 12 MB')
+      if (buffer.length > MAX_SEND_PHOTO_SIZE) throw new Error(`图片超过 ${MAX_SEND_PHOTO_SIZE / 1024 / 1024} MB，base64 发送可能被 QQ 拒绝`)
       const mime = MIME_TYPES[path.extname(file).toLowerCase()] || 'image/jpeg'
       return h.image(buffer, mime)
     } catch (error) {
       logger.warn(`读取老婆照片失败（${file}）：${error.message}`)
-      return h.text(`（照片读取失败：${path.basename(file)}，请检查面板中的照片文件名）`)
+      return h.text(`（照片发送失败：${path.basename(file)}，${error.message}）`)
     }
   }
 
@@ -401,12 +404,13 @@ module.exports.apply = async (ctx, rawConfig) => {
       if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
         try {
           const buffer = await fs.readFile(local)
-          if (buffer.length && buffer.length <= MAX_PHOTO_SIZE) {
+          if (buffer.length && buffer.length <= MAX_SEND_PHOTO_SIZE) {
             const mime = MIME_TYPES[path.extname(local).toLowerCase()] || 'image/jpeg'
             return h.image(buffer, mime)
           }
+          logger.warn(`本地公式照过大，改用在线链接（${path.basename(local)}，${(buffer.length / 1024 / 1024).toFixed(1)} MB）`)
         } catch {
-          // 本地文件不存在或过大时改用在线链接
+          // 本地文件不存在或读取失败时改用在线链接
         }
       }
     }
@@ -739,7 +743,29 @@ module.exports.apply = async (ctx, rawConfig) => {
 
       if (!matched.length) return `没有找到与“${keyword}”相关的成员。`
       const shown = matched.slice(0, MAX_QUERY_RESULTS)
-      const results = []
+
+      // 逐条发送：每位成员的文字与照片拆成独立消息，避免多条大图拼成一条被 QQ 拒收。
+      // 没有 session.send 的环境（如测试 mock）退化为返回元素数组。
+      if (typeof session.send !== 'function') {
+        const results = []
+        for (const member of shown) {
+          const lines = [
+            `【${member.name}${member.status}】`,
+            `所属团体：${member.group || '—'}`,
+            `微博：${member.weibo || '—'}`,
+            `备注：${member.remark || '—'}`,
+          ]
+          results.push(h.text(lines.join('\n')))
+          const photo = await buildMemberPhoto(member)
+          if (photo) results.push(photo)
+        }
+        if (matched.length > shown.length) {
+          results.push(h.text(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`))
+        }
+        results.push(h.text(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`))
+        return results
+      }
+
       for (const member of shown) {
         const lines = [
           `【${member.name}${member.status}】`,
@@ -747,15 +773,14 @@ module.exports.apply = async (ctx, rawConfig) => {
           `微博：${member.weibo || '—'}`,
           `备注：${member.remark || '—'}`,
         ]
-        results.push(h.text(lines.join('\n')))
+        await session.send(lines.join('\n'))
         const photo = await buildMemberPhoto(member)
-        if (photo) results.push(photo)
+        if (photo) await session.send(photo)
       }
       if (matched.length > shown.length) {
-        results.push(h.text(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`))
+        await session.send(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`)
       }
-      results.push(h.text(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`))
-      return results
+      await session.send(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`)
     })
 
   ctx.command('查老婆导入 [source]', '管理员导入或重载成员资料（粘贴 JSON，或提供本地文件路径 / http(s) 链接）')

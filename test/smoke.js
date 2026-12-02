@@ -77,7 +77,13 @@ function createContext(baseDir) {
 }
 
 function session(userId = '10001', platform = 'onebot', authority = 1) {
-  return { userId, platform, user: { authority } }
+  const result = { userId, platform, user: { authority } }
+  result.enableSend = () => {
+    result.sent = []
+    result.send = async (message) => { result.sent.push(message); return message }
+    return result
+  }
+  return result
 }
 
 function textOf(result) {
@@ -248,7 +254,7 @@ async function run() {
     const missing = await prepare(missingDir, missingConfig)
     const missingResult = textOf(await missing.commands.get('抽老婆').handler({ session: session() }))
     assert.match(missingResult, /抽到了：小透明/)
-    assert.match(missingResult, /照片读取失败：不存在\.jpg/)
+    assert.match(missingResult, /照片发送失败：不存在\.jpg/)
 
     // 管理员命令：按文件名添加、权限校验、重复名字、附带图片自动保存、持久化。
     const manageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-manage-'))
@@ -342,6 +348,32 @@ async function run() {
       /【新成员】[\s\S]*备注：导入测试/,
     )
 
+    // 逐条发送：命中多张照片时文字与图片分开成独立消息，避免拼成一条被 QQ 拒收；
+    // 超大本地图（>2 MB）回退在线链接。用独立上下文，避免前面的导入改写 members。
+    const sendDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-send-'))
+    await fs.mkdir(path.join(sendDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
+    await fs.writeFile(path.join(sendDir, 'data', 'waifu-draw', 'photos', '团-A.png'), Buffer.alloc(3 * 1024 * 1024))
+    await fs.writeFile(path.join(sendDir, 'data', 'waifu-draw', 'members.json'), JSON.stringify({
+      members: [
+        { name: 'KIKO', group: '团', photoFile: '团-A.png', photoUrl: 'https://example.com/a.png' },
+        { name: 'KIKO2', group: '团', photoUrl: 'https://example.com/b.png' },
+      ],
+    }))
+    const sendCtx = await prepare(sendDir)
+    const sentSession = session('10001', 'onebot', 1).enableSend()
+    await sendCtx.commands.get('查老婆').handler({ session: sentSession }, 'kiko')
+    assert.ok(sentSession.sent.length >= 5, '应逐条发送多条消息')
+    const sentTexts = sentSession.sent.filter((m) => typeof m === 'string')
+    assert.ok(sentTexts.some((m) => m.includes('【KIKO】')), '文字应单独成条')
+    assert.ok(sentTexts.every((m) => !m.includes('"type":')), '文字与图片不应合并')
+    const sentImages = sentSession.sent.filter((m) => m && m.type === 'image')
+    assert.equal(sentImages.length, 2, '两位成员各发一张图片')
+    assert.ok(
+      sentImages.some((m) => String(m.attrs.url).startsWith('https://example.com/a.png')),
+      '超大本地图应回退为在线链接图片',
+    )
+    assert.ok(sentTexts.some((m) => m.includes('资料来源：')), '末尾仍应发送来源声明')
+
     // 成员资料同步：本地照片优先、在线下载、下载失败回退、重名消歧、权限、名单覆盖。
     const syncDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-sync-'))
     await fs.mkdir(path.join(syncDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
@@ -414,10 +446,10 @@ async function run() {
     assert.match(textOf(empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, syncCtx]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, sendCtx, syncCtx]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, syncDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, sendDir, syncDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
     console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / member sync / empty list / first-draw hint / cross-group')
