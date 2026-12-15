@@ -110,6 +110,7 @@ const baseConfig = {
   cooldown: 0,
   dailyLimit: 0,
   sendPhoto: true,
+  cardImage: false,
 }
 
 async function prepare(baseDir, config = baseConfig) {
@@ -146,7 +147,7 @@ async function run() {
     assert.equal(seen.size, 2, '随机抽取应覆盖两位老婆')
 
     // 统计：数量、两位小数占比、两个 TOP7 排行。
-    const statsText = textOf(stats({ session: session() }))
+    const statsText = textOf(await stats({ session: session() }))
     assert.match(statsText, /老婆数量：2 \/ 2/)
     assert.match(statsText, /已有占比：100\.00%/)
     assert.match(statsText, /累计情缘 TOP7：/)
@@ -175,7 +176,7 @@ async function run() {
     const groupB = { ...session(), guildId: 'group-b' }
     await crossDraw({ session: groupA })
     await crossDraw({ session: groupB })
-    const crossStats = textOf(cross.commands.get('老婆统计').handler({ session: session() }))
+    const crossStats = textOf(await cross.commands.get('老婆统计').handler({ session: session() }))
     assert.match(crossStats, /累计抽取：2 次/, '不同群的抽取应合并到同一用户统计')
 
     // 权限：管理员可看名单，普通用户不可看。
@@ -187,7 +188,7 @@ async function run() {
     // 持久化：卸载后重新加载，统计保留。
     await Promise.all(dispose.map((handler) => handler()))
     const reloaded = await prepare(baseDir)
-    const reloadedStats = textOf(reloaded.commands.get('老婆统计').handler({ session: session() }))
+    const reloadedStats = textOf(await reloaded.commands.get('老婆统计').handler({ session: session() }))
     assert.match(reloadedStats, /累计抽取：40 次/)
 
     // CD 限制。
@@ -439,17 +440,44 @@ async function run() {
       global.fetch = originalFetch
     }
 
+    // 图片卡片模式：老婆统计返回 PNG 图片元素；查老婆每位成员一张卡片图，信息/链接/来源都在图上。
+    const cardDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-card-'))
+    await fs.mkdir(path.join(cardDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
+    // 用绘图库生成一张真实 PNG 作为公式照，验证卡片内嵌图片的完整链路。
+    const { createCanvas } = require('@napi-rs/canvas')
+    const photoCanvas = createCanvas(60, 90)
+    const photoCtx = photoCanvas.getContext('2d')
+    photoCtx.fillStyle = '#c33'
+    photoCtx.fillRect(0, 0, 60, 90)
+    await fs.writeFile(path.join(cardDir, 'data', 'waifu-draw', 'photos', '夏夜拯救世界-Moshi.png'), photoCanvas.toBuffer('image/png'))
+    await fs.writeFile(path.join(cardDir, 'data', 'waifu-draw', 'members.json'), JSON.stringify({
+      source: '腾讯文档「成员信息」工作表',
+      sourceUrl: 'https://docs.qq.com/sheet/DZkpYRmFvTUZXT3ZI',
+      members: [
+        { name: 'Moshi', group: '夏夜拯救世界', weibo: 'https://weibo.com/u/5966871410', remark: '飞行成员', photoFile: '夏夜拯救世界-Moshi.png', status: '' },
+        { name: 'KIKO', group: 'starecho', weibo: 'https://weibo.com/u/5687386169', remark: '原：LovePower', photoFile: '', status: '' },
+      ],
+    }))
+    const cardCtx = await prepare(cardDir, { ...baseConfig, cardImage: true })
+    const cardStats = await cardCtx.commands.get('老婆统计').handler({ session: session('10001', 'onebot', 1) })
+    assert.equal(cardStats.type, 'image', '老婆统计应返回图片元素')
+    assert.equal(cardStats.attrs.mime, 'image/png')
+    assert.ok(cardStats.attrs.url.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), '应为 PNG 图片')
+    const cardResults = await cardCtx.commands.get('查老婆').handler({ session: session('10001', 'onebot', 1) }, 'Moshi')
+    assert.ok(cardResults.length >= 1 && cardResults.every((e) => e.type === 'image'), '查老婆应返回卡片图元素')
+    assert.ok(cardResults[0].attrs.url.length > 1000, '卡片图应为真实 PNG 数据')
+
     // 空名单不应崩溃。
     const empty = createContext(await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-empty-')))
     await plugin.apply(empty.context, { ...baseConfig, waifus: [] })
     assert.match(textOf(await empty.commands.get('抽老婆').handler({ session: session() })), /还没有添加老婆/)
-    assert.match(textOf(empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
+    assert.match(textOf(await empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, sendCtx, syncCtx]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, sendCtx, syncCtx, cardCtx]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, sendDir, syncDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, sendDir, syncDir, cardDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
     console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / member sync / empty list / first-draw hint / cross-group')

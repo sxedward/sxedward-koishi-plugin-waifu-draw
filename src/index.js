@@ -6,6 +6,7 @@
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { h, Logger, Schema } = require('koishi')
+const card = require('./card')
 
 const name = 'waifu-draw'
 const logger = new Logger(name)
@@ -82,6 +83,10 @@ const Config = Schema.object({
   sendPhoto: Schema.boolean()
     .default(true)
     .description('抽中时是否一并发送照片。关闭后只发送名字与情缘。'),
+
+  cardImage: Schema.boolean()
+    .default(true)
+    .description('查老婆 / 老婆统计是否以图片卡片形式返回结果（信息、微博链接、公式照、资料来源都印在图上）。关闭后恢复为纯文字 + 照片。需安装绘图依赖 @napi-rs/canvas，缺失时自动回退纯文字。'),
 })
 
 function normalizeConfig(config = {}) {
@@ -95,6 +100,7 @@ function normalizeConfig(config = {}) {
     adminCooldown: Number.isFinite(config.adminCooldown) ? Math.max(0, config.adminCooldown) : null,
     adminDailyLimit: Number.isFinite(config.adminDailyLimit) ? Math.max(0, config.adminDailyLimit) : null,
     sendPhoto: config.sendPhoto !== false,
+    cardImage: config.cardImage !== false,
   }
 }
 
@@ -211,7 +217,7 @@ function safeFileName(value) {
 
 module.exports.name = name
 module.exports.Config = Config
-module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群）；管理员有独立的 CD 与每日次数限制，可用“老婆添加 / 老婆删除”维护名单，用“查老婆”模糊查询成员资料，并用“老婆同步”根据腾讯文档成员资料批量更新老婆名单与照片。'
+module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群，默认以图片卡片展示）；管理员有独立的 CD 与每日次数限制，可用“老婆添加 / 老婆删除”维护名单，用“查老婆”模糊查询成员资料（默认每人一张卡片图），并用“老婆同步”根据腾讯文档成员资料批量更新老婆名单与照片。'
 
 module.exports.apply = async (ctx, rawConfig) => {
   const config = normalizeConfig(rawConfig)
@@ -416,6 +422,37 @@ module.exports.apply = async (ctx, rawConfig) => {
     }
     if (/^https?:\/\//i.test(member.photoUrl) || /^data:image\//i.test(member.photoUrl)) {
       return h.image(member.photoUrl)
+    }
+    return null
+  }
+
+  // 读取成员照片的 buffer，供卡片图内嵌使用：本地优先，在线兜底。
+  async function readMemberPhotoBuffer(member) {
+    if (member.photoFile) {
+      const local = path.resolve(photoDir, path.basename(member.photoFile))
+      const relative = path.relative(photoDir, local)
+      if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
+        try {
+          const buffer = await fs.readFile(local)
+          if (buffer.length && buffer.length <= MAX_PHOTO_SIZE) return buffer
+        } catch {
+          // 本地不存在时改用在线链接
+        }
+      }
+    }
+    if (/^https?:\/\//i.test(member.photoUrl)) {
+      try {
+        const response = await fetch(member.photoUrl, {
+          signal: AbortSignal.timeout(15000),
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; KoishiWaifuDraw/1.0)' },
+        })
+        if (response.ok) {
+          const buffer = Buffer.from(await response.arrayBuffer())
+          if (buffer.length && buffer.length <= MAX_PHOTO_SIZE) return buffer
+        }
+      } catch {
+        // 在线下载失败则卡片显示“暂无照片”
+      }
     }
     return null
   }
@@ -632,7 +669,7 @@ module.exports.apply = async (ctx, rawConfig) => {
   ctx.command('老婆统计', '查询我的老婆数量、占比以及情缘 / 次数前 7 名（单人全局汇总，不分群）')
     .alias('waifu.stats')
     .alias('我的老婆')
-    .action(({ session }) => {
+    .action(async ({ session }) => {
       // 单人全局汇总：只看当前用户自己的记录，且该记录跨所有群合并（键不含群 ID）。
       const record = records[userKey(session)] || emptyRecord()
       const allowed = new Set(wives.map((wife) => wife.name))
@@ -640,6 +677,24 @@ module.exports.apply = async (ctx, rawConfig) => {
         .filter(([wifeName, value]) => value.count > 0 && allowed.has(wifeName))
         .length
       const percent = wives.length > 0 ? (owned / wives.length * 100).toFixed(2) : '0.00'
+      const byBond = topBy(record, 'bond', allowed)
+      const byCount = topBy(record, 'count', allowed)
+
+      if (config.cardImage && card.available) {
+        try {
+          const buffer = await card.buildStatsCard({
+            owned,
+            totalWives: wives.length,
+            percent,
+            totalDraws: record.total,
+            byBond: byBond.map(([wifeName, value]) => [wifeName, value.bond]),
+            byCount: byCount.map(([wifeName, value]) => [wifeName, value.count]),
+          })
+          if (buffer) return h.image(buffer, 'image/png')
+        } catch (error) {
+          logger.warn(`生成老婆统计卡片失败，回退纯文字：${error.message}`)
+        }
+      }
 
       const lines = [
         '【老婆统计】（单人全局汇总，不分群）',
@@ -648,7 +703,6 @@ module.exports.apply = async (ctx, rawConfig) => {
         `累计抽取：${record.total} 次`,
       ]
 
-      const byBond = topBy(record, 'bond', allowed)
       lines.push('', '累计情缘 TOP7：')
       if (byBond.length) {
         byBond.forEach(([wifeName, value], index) => {
@@ -658,7 +712,6 @@ module.exports.apply = async (ctx, rawConfig) => {
         lines.push('暂无记录，快去抽老婆吧。')
       }
 
-      const byCount = topBy(record, 'count', allowed)
       lines.push('', '累计次数 TOP7：')
       if (byCount.length) {
         byCount.forEach(([wifeName, value], index) => {
@@ -743,12 +796,34 @@ module.exports.apply = async (ctx, rawConfig) => {
 
       if (!matched.length) return `没有找到与“${keyword}”相关的成员。`
       const shown = matched.slice(0, MAX_QUERY_RESULTS)
+      const sourceLine = membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'
 
-      // 逐条发送：每位成员的文字与照片拆成独立消息，避免多条大图拼成一条被 QQ 拒收。
+      // 卡片模式：每位成员一张图（信息、微博、公式照、来源都在图里），只发一条消息。
+      // 依赖绘图库不可用或生成失败时，回退到逐条文字 + 照片。
+      const useCard = config.cardImage && card.available
+      const cards = []
+      if (useCard) {
+        for (const member of shown) {
+          try {
+            const photoBuffer = await readMemberPhotoBuffer(member)
+            const buffer = await card.buildMemberCard(member, sourceLine, photoBuffer)
+            if (buffer) cards.push({ member, element: h.image(buffer, 'image/png') })
+          } catch (error) {
+            logger.warn(`生成查老婆卡片失败，将回退文字（${member.name}）：${error.message}`)
+          }
+        }
+      }
+      // 部分生成失败时全部回退，保证结果形态一致。
+      const allCards = cards.length === shown.length
+
       // 没有 session.send 的环境（如测试 mock）退化为返回元素数组。
       if (typeof session.send !== 'function') {
         const results = []
         for (const member of shown) {
+          if (allCards) {
+            results.push(cards.find((item) => item.member === member).element)
+            continue
+          }
           const lines = [
             `【${member.name}${member.status}】`,
             `所属团体：${member.group || '—'}`,
@@ -762,11 +837,18 @@ module.exports.apply = async (ctx, rawConfig) => {
         if (matched.length > shown.length) {
           results.push(h.text(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`))
         }
-        results.push(h.text(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`))
+        // 卡片已把来源印在图上；纯文字模式仍需单独发送。
+        if (!allCards) {
+          results.push(h.text(`资料来源：${sourceLine}\n（数据版权归原作者及所属团体所有）`))
+        }
         return results
       }
 
       for (const member of shown) {
+        if (allCards) {
+          await session.send(cards.find((item) => item.member === member).element)
+          continue
+        }
         const lines = [
           `【${member.name}${member.status}】`,
           `所属团体：${member.group || '—'}`,
@@ -780,7 +862,10 @@ module.exports.apply = async (ctx, rawConfig) => {
       if (matched.length > shown.length) {
         await session.send(`……还有 ${matched.length - shown.length} 位匹配成员，请提供更精确的关键词。`)
       }
-      await session.send(`资料来源：${membersMeta.sourceUrl || membersMeta.source || '腾讯文档「成员信息」工作表'}\n（数据版权归原作者及所属团体所有）`)
+      // 卡片已把来源印在图上；纯文字模式仍需单独发送。
+      if (!allCards) {
+        await session.send(`资料来源：${sourceLine}\n（数据版权归原作者及所属团体所有）`)
+      }
     })
 
   ctx.command('查老婆导入 [source]', '管理员导入或重载成员资料（粘贴 JSON，或提供本地文件路径 / http(s) 链接）')
