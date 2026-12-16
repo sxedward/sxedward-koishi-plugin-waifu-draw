@@ -126,7 +126,7 @@ async function run() {
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-test-'))
   try {
     const { commands, dispose } = await prepare(baseDir)
-    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除', '查老婆', '查老婆导入', '老婆同步'])
+    assert.deepEqual([...commands.keys()], ['抽老婆', '老婆统计', '老婆名单', '老婆添加', '老婆删除', '查老婆', '查老婆导入', '成员资料更新', '老婆同步'])
 
     const draw = commands.get('抽老婆').handler
     const stats = commands.get('老婆统计').handler
@@ -467,6 +467,77 @@ async function run() {
     assert.ok(cardResults.length >= 1 && cardResults.every((e) => e.type === 'image'), '查老婆应返回卡片图元素')
     assert.ok(cardResults[0].attrs.url.length > 1000, '卡片图应为真实 PNG 数据')
 
+    // 成员资料更新：根据腾讯文档导出数据全量替换成员/团体/公式照/备注，照片按名字继承。
+    const updateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-update-'))
+    await fs.mkdir(path.join(updateDir, 'data', 'waifu-draw', 'photos'), { recursive: true })
+    await fs.writeFile(path.join(updateDir, 'data', 'waifu-draw', 'members.json'), JSON.stringify({
+      source: '腾讯文档「成员信息」工作表',
+      sourceUrl: 'https://docs.qq.com/sheet/DZkpYRmFvTUZXT3ZI',
+      members: [
+        { name: 'Moshi', group: '旧团体', weibo: 'https://weibo.com/u/1', photoUrl: 'https://old/moshi.png', photoFile: '夏夜拯救世界-Moshi.png', remark: '旧备注', status: '' },
+        { name: '将被移除', group: '旧团体', weibo: '', photoUrl: '', photoFile: '', remark: '', status: '' },
+      ],
+    }))
+    const updateCtx = await prepare(updateDir)
+    const update = updateCtx.commands.get('成员资料更新').handler
+    const updateFile = path.join(updateDir, 'export.json')
+    assert.match(textOf(await update({ session: session('99999', 'onebot', 1) }, '{}')), /只有插件面板/, '非管理员不能更新')
+
+    // 1) members.json 格式：全量替换，旧库不存在的成员被移除；新数据缺照片时按名字继承。
+    await fs.writeFile(updateFile, JSON.stringify({
+      source: '腾讯文档「成员信息」工作表',
+      sourceUrl: 'https://docs.qq.com/sheet/DZkpYRmFvTUZXT3ZI',
+      members: [
+        { name: 'Moshi', group: '夏夜拯救世界', remark: '飞行成员' },
+        { name: '新成员', group: 'starecho', remark: '' },
+      ],
+    }))
+    const jsonResult = textOf(await update({ session: session('10001', 'onebot', 1) }, updateFile))
+    assert.match(jsonResult, /成员 2 位，团体 2 个/)
+    assert.match(jsonResult, /有公式照 1 位，有备注 1 位/)
+    const afterJson = JSON.parse(await fs.readFile(path.join(updateDir, 'data', 'waifu-draw', 'members.json'), 'utf8'))
+    assert.equal(afterJson.members.length, 2, '应全量替换为 2 位')
+    assert.equal(afterJson.members.some((m) => m.name === '将被移除'), false, '旧成员应被移除')
+    const moshi = afterJson.members.find((m) => m.name === 'Moshi')
+    assert.equal(moshi.group, '夏夜拯救世界', '团体应更新')
+    assert.equal(moshi.remark, '飞行成员', '备注应更新')
+    assert.equal(moshi.photoUrl, 'https://old/moshi.png', '公式照应按名字继承')
+    assert.equal(moshi.photoFile, '夏夜拯救世界-Moshi.png', '本地照片应按名字继承')
+
+    // 2) CSV 中文表头：团体向下填充、公式照列为空、备注中的逗号可解析。
+    const csvFile = path.join(updateDir, 'export.csv')
+    await fs.writeFile(csvFile, [
+      ',灰色已退，蓝色暂休,,,,,,',
+      '团体名称,成员信息,成员微博,最新公式照,应援色,个人群,备注,',
+      '夏夜拯救世界,Moshi,https://weibo.com/u/5966871410, ,靛青色,,原：Seeklink，飞行成员,',
+      ',猫鼬nekouyo,https://weibo.com/u/8484262123, ,云絮白,,飞行,',
+    ].join('\n'))
+    const csvResult = textOf(await update({ session: session('10001', 'onebot', 1) }, csvFile))
+    assert.match(csvResult, /成员 2 位，团体 1 个/)
+    const afterCsv = JSON.parse(await fs.readFile(path.join(updateDir, 'data', 'waifu-draw', 'members.json'), 'utf8'))
+    const nekouyo = afterCsv.members.find((m) => m.name === '猫鼬nekouyo')
+    assert.equal(nekouyo.group, '夏夜拯救世界', '团体列应向下填充')
+    assert.equal(nekouyo.weibo, 'https://weibo.com/u/8484262123', '微博应解析')
+    assert.equal(afterCsv.members.find((m) => m.name === 'Moshi').photoUrl, 'https://old/moshi.png', 'CSV 无公式照时继承旧库')
+
+    // 3) API cells 格式：按行列提取，状态色判断已退/暂休。
+    const cellsFile = path.join(updateDir, 'cells.json')
+    await fs.writeFile(cellsFile, JSON.stringify({
+      cells: [
+        { row: 2, col: 1, string_value: 'Moshi' },
+        { row: 2, col: 3, image_url: 'https://new/moshi.png' },
+        { row: 3, col: 0, string_value: 'starecho' },
+        { row: 3, col: 1, string_value: 'kiko', font_color: 'FFBFBFBF' },
+      ],
+      styles: [{ row: 3, col: 1, font_color: 'FFBFBFBF' }],
+    }))
+    const cellsResult = textOf(await update({ session: session('10001', 'onebot', 1) }, cellsFile))
+    assert.match(cellsResult, /成员 2 位，团体 2 个/)
+    const afterCells = JSON.parse(await fs.readFile(path.join(updateDir, 'data', 'waifu-draw', 'members.json'), 'utf8'))
+    const kiko = afterCells.members.find((m) => m.name === 'kiko')
+    assert.equal(kiko.status, '（已退）', '灰色字体应标记为已退')
+    assert.equal(kiko.group, 'starecho', '团体应解析')
+
     // 空名单不应崩溃。
     const empty = createContext(await fs.mkdtemp(path.join(os.tmpdir(), 'waifu-draw-empty-')))
     await plugin.apply(empty.context, { ...baseConfig, waifus: [] })
@@ -474,13 +545,13 @@ async function run() {
     assert.match(textOf(await empty.commands.get('老婆统计').handler({ session: session() })), /已有占比：0\.00%/)
 
     // 先让仍有延迟落盘定时器的上下文完成写入，再删临时目录（避免 Windows 上 rmdir 竞态）。
-    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, sendCtx, syncCtx, cardCtx]) {
+    for (const handle of [cd, limit, adminCtx, fallback, missing, first, cross, queryCtx, sendCtx, syncCtx, cardCtx, updateCtx]) {
       await Promise.all(handle.dispose.map((handler) => handler()))
     }
-    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, sendDir, syncDir, cardDir]) {
+    for (const dir of [cdDir, limitDir, adminDir, fallbackDir, missingDir, manageDir, firstDir, crossDir, queryDir, sendDir, syncDir, cardDir, updateDir]) {
       await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
-    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / member sync / empty list / first-draw hint / cross-group')
+    console.log('smoke tests passed: draw / stats / admin / persistence / cooldown / daily limit / admin separate limits / missing photo / manage commands / panel override / member query / import / member update / member sync / image cards / empty list / first-draw hint / cross-group')
   } finally {
     await fs.rm(baseDir, { recursive: true, force: true })
   }

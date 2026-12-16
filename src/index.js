@@ -173,6 +173,133 @@ function normalizeMembers(input) {
   return result
 }
 
+// ——— 腾讯文档导出数据解析：兼容 members.json / API cells / CSV 三种格式 ———
+const EXPORT_COLUMNS = {
+  name: ['成员信息', '成员', '姓名', 'name', 'member'],
+  group: ['团体名称', '团体', '所属团体', 'group'],
+  weibo: ['成员微博', '微博', 'weibo'],
+  photoUrl: ['最新公式照', '公式照', 'photoUrl', 'photo'],
+  remark: ['备注', 'remark'],
+}
+const GRAY_COLORS = new Set(['FFBFBFBF', 'FFA5A5A5', 'FFD8D8D8', 'FF808080', 'FF7F7F7F'])
+const BLUE_COLORS = new Set(['FF2972F4'])
+
+function cellText(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim()
+}
+
+// 解析一行 CSV（支持引号包裹与字段内逗号）
+function parseCsvLine(line) {
+  const cells = []
+  let current = ''
+  let quoted = false
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i]
+    if (char === '"') {
+      if (quoted && line[i + 1] === '"') { current += '"'; i += 1 } else quoted = !quoted
+    } else if (char === ',' && !quoted) {
+      cells.push(current.trim())
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function matchColumn(header, aliases) {
+  const normalized = cellText(header).toLowerCase()
+  return aliases.some((alias) => normalized.includes(alias.toLowerCase()))
+}
+
+// 从腾讯文档导出的 CSV 文本解析成员（表头可变、团体列向下填充、公式照列常为空）。
+function parseMembersFromCsv(text) {
+  const lines = String(text || '').split(/\r?\n/).filter((line) => line.trim())
+  if (lines.length < 2) throw new Error('CSV 内容不足，至少需要表头和一行数据')
+  let headerIndex = -1
+  for (let i = 0; i < Math.min(lines.length, 5); i += 1) {
+    const cells = parseCsvLine(lines[i])
+    if (cells.some((cell) => matchColumn(cell, EXPORT_COLUMNS.name))) { headerIndex = i; break }
+  }
+  if (headerIndex < 0) throw new Error('未找到成员表头行（应包含“成员信息”或“成员”列）')
+  const header = parseCsvLine(lines[headerIndex])
+  const columns = {}
+  for (const [field, aliases] of Object.entries(EXPORT_COLUMNS)) {
+    columns[field] = header.findIndex((cell) => matchColumn(cell, aliases))
+  }
+  if (columns.name < 0) throw new Error('CSV 表头中没有可识别的成员列')
+  const result = []
+  let currentGroup = ''
+  for (const line of lines.slice(headerIndex + 1)) {
+    const cells = parseCsvLine(line)
+    const pick = (field) => columns[field] >= 0 ? cellText(cells[columns[field]]) : ''
+    const group = pick('group')
+    if (group) currentGroup = group
+    const name = pick('name')
+    if (!name) continue
+    result.push(sanitizeMember({
+      name,
+      group: group || currentGroup,
+      weibo: pick('weibo'),
+      photoUrl: pick('photoUrl'),
+      remark: pick('remark'),
+    }))
+  }
+  return result.filter(Boolean)
+}
+
+// 从腾讯文档 API 原始 cells（get_cell_data + get_cell_style 的合并结果）解析成员。
+function parseMembersFromCells(cells, styles) {
+  const byPos = new Map()
+  for (const cell of Array.isArray(cells) ? cells : []) {
+    if (!cell || !Number.isInteger(cell.row) || !Number.isInteger(cell.col)) continue
+    byPos.set(`${cell.row}:${cell.col}`, cell)
+  }
+  const font = new Map()
+  for (const style of Array.isArray(styles) ? styles : []) {
+    if (!style || !Number.isInteger(style.row) || !Number.isInteger(style.col)) continue
+    font.set(`${style.row}:${style.col}`, cellText(style.font_color).toUpperCase())
+  }
+  const rows = [...new Set([...byPos.keys()].map((key) => Number(key.split(':')[0])))].sort((a, b) => a - b)
+  const result = []
+  let currentGroup = ''
+  for (const row of rows) {
+    if (row <= 1) continue // 跳过图例行与表头行
+    const group = cellText(byPos.get(`${row}:0`)?.string_value)
+    if (group) currentGroup = group
+    const name = cellText(byPos.get(`${row}:1`)?.string_value)
+    if (!name) continue
+    const weiboCell = byPos.get(`${row}:2`) || {}
+    const weibo = cellText(weiboCell.hyperlinks?.[0]?.url || weiboCell.string_value)
+    const photoUrl = cellText(byPos.get(`${row}:3`)?.image_url)
+    const remark = cellText(byPos.get(`${row}:6`)?.string_value)
+    const color = font.get(`${row}:1`) || ''
+    const status = GRAY_COLORS.has(color) ? '（已退）' : BLUE_COLORS.has(color) ? '（暂休）' : ''
+    result.push(sanitizeMember({ name, group: group || currentGroup, weibo, photoUrl, remark, status }))
+  }
+  return result
+}
+
+// 自动识别导出数据格式：members.json / API cells / CSV。
+function parseMemberExport(text) {
+  const raw = String(text || '').trim()
+  if (!raw) throw new Error('内容为空')
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    let parsed
+    try { parsed = JSON.parse(raw) } catch (error) { throw new Error(`JSON 解析失败：${error.message}`) }
+    const normalized = normalizeMembers(parsed)
+    if (normalized.length) return { members: normalized, meta: parsed }
+    if (parsed && Array.isArray(parsed.cells)) {
+      const members = parseMembersFromCells(parsed.cells, parsed.styles || parsed.cellStyles)
+      if (members.length) return { members, meta: parsed }
+    }
+    throw new Error('JSON 中没有可识别的成员记录（需含 members 数组或 cells 数组）')
+  }
+  const members = parseMembersFromCsv(raw)
+  return { members, meta: {} }
+}
+
 // 统计与抽取记录只按「平台:用户」区分，刻意不含 guildId / channelId，
 // 因此同一用户跨任意群的抽取都会汇入同一份记录（单人全局汇总，不分群）。
 function userKey(session) {
@@ -217,7 +344,7 @@ function safeFileName(value) {
 
 module.exports.name = name
 module.exports.Config = Config
-module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群，默认以图片卡片展示）；管理员有独立的 CD 与每日次数限制，可用“老婆添加 / 老婆删除”维护名单，用“查老婆”模糊查询成员资料（默认每人一张卡片图），并用“老婆同步”根据腾讯文档成员资料批量更新老婆名单与照片。'
+module.exports.usage = '发送“抽老婆”抽取老婆、情缘与照片（首次抽到会提示），发送“老婆统计”查看单人全局汇总（不分群，默认以图片卡片展示）；管理员有独立的 CD 与每日次数限制，可用“老婆添加 / 老婆删除”维护名单，用“查老婆”模糊查询成员资料（默认每人一张卡片图），用“成员资料更新”根据腾讯文档导出数据全量更新成员/团体/公式照/备注，并用“老婆同步”根据腾讯文档成员资料批量更新老婆名单与照片。'
 
 module.exports.apply = async (ctx, rawConfig) => {
   const config = normalizeConfig(rawConfig)
@@ -333,6 +460,49 @@ module.exports.apply = async (ctx, rawConfig) => {
       notice: String(parsed?.notice || ''),
     }
     return imported.length
+  }
+
+  // 根据腾讯文档导出数据全量替换成员资料：新数据优先，公式照/本地照片按成员名从旧库继承。
+  async function replaceMembersFromExport(text) {
+    const { members: incoming, meta } = parseMemberExport(text)
+    if (!incoming.length) throw new Error('导出数据中没有可用的成员记录')
+
+    const oldByName = new Map()
+    for (const member of members) oldByName.set(member.name, member)
+    const replaced = incoming.map((member) => {
+      const old = oldByName.get(member.name)
+      return {
+        name: member.name,
+        group: member.group || old?.group || '',
+        weibo: member.weibo || old?.weibo || '',
+        // CSV 的公式照列为空（嵌入图片不导出），继承旧库的在线公式照链接。
+        photoUrl: member.photoUrl || old?.photoUrl || '',
+        photoFile: member.photoFile || old?.photoFile || '',
+        remark: member.remark || old?.remark || '',
+        status: member.status || old?.status || '',
+      }
+    })
+
+    await writeJson(membersFile, {
+      source: cellText(meta?.source) || '腾讯文档「成员信息」工作表',
+      sourceUrl: cellText(meta?.sourceUrl) || cellText(membersMeta.sourceUrl),
+      notice: cellText(meta?.notice) || cellText(membersMeta.notice),
+      members: replaced,
+    })
+    members = replaced
+    membersMeta = {
+      source: cellText(meta?.source) || '腾讯文档「成员信息」工作表',
+      sourceUrl: cellText(meta?.sourceUrl) || cellText(membersMeta.sourceUrl),
+      notice: cellText(meta?.notice) || cellText(membersMeta.notice),
+    }
+
+    const groups = new Set(replaced.map((member) => member.group).filter(Boolean))
+    return {
+      total: replaced.length,
+      groups: groups.size,
+      photos: replaced.filter((member) => member.photoUrl || member.photoFile).length,
+      remarks: replaced.filter((member) => member.remark).length,
+    }
   }
 
   // 解析成员资料来源：粘贴的 JSON、本地路径、http(s) 链接或附带的文件；留空时读取已有 members.json。
@@ -884,6 +1054,29 @@ module.exports.apply = async (ctx, rawConfig) => {
         return `已导入成员资料 ${count} 条，保存在 ${membersFile}。`
       } catch (error) {
         return `导入失败：${error.message}`
+      }
+    })
+
+  ctx.command('成员资料更新 [来源]', '管理员根据腾讯文档导出数据全量更新成员、团体、公式照与备注（支持 JSON / CSV / API cells）')
+    .alias('waifu.update')
+    .action(async ({ session }, source) => {
+      if (!isAdmin(config, session)) return '只有插件面板中设置的管理员可以更新成员资料。'
+      let text
+      try {
+        text = await loadMemberText(session, source)
+      } catch (error) {
+        return error.message
+      }
+
+      try {
+        const stats = await replaceMembersFromExport(text)
+        return [
+          `已根据腾讯文档导出数据全量更新成员资料，保存在 ${membersFile}。`,
+          `成员 ${stats.total} 位，团体 ${stats.groups} 个，有公式照 ${stats.photos} 位，有备注 ${stats.remarks} 位。`,
+          '公式照与本地照片按成员名从旧资料继承；新数据会完全替换旧成员名单（旧库中不在新数据里的成员会被移除），但用户抽取记录不受影响。',
+        ].join('\n')
+      } catch (error) {
+        return `更新失败：${error.message}`
       }
     })
 
